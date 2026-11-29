@@ -13,7 +13,6 @@ from .schemas import (
     ExpertStatus,
     PauseRequest,
     SampleStatus,
-    SubmitAccepted,
     SubmitRejected,
     SubmitRequest,
 )
@@ -41,8 +40,10 @@ app = FastAPI(
     description=(
         "门控把每条工件向量路由给权重最高的两个缺陷分类专家，"
         "各专家独立组批推理，按归一化权重合成最终缺陷分数。"
+        "conclusion_only 请求只取复检结论：首位专家出分后若结论已唯一，"
+        "即提前结单并撤回另一专家未开跑的任务，缺失分数与总分留空。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -69,7 +70,9 @@ async def submit_sample(req: SubmitRequest):
     if not np.isfinite(vector).all():
         raise HTTPException(status_code=422, detail="特征向量包含 NaN 或无穷值")
 
-    accepted, payload = await _orchestrator(app).submit(vector)
+    accepted, payload = await _orchestrator(app).submit(
+        vector, conclusion_only=req.conclusion_only
+    )
     if not accepted:
         # 两边队列都没有空位（或其中之一满），整体拒收
         raise HTTPException(status_code=503, detail=payload)

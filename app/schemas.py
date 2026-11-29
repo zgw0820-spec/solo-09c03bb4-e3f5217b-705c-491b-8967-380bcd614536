@@ -9,6 +9,14 @@ from pydantic import BaseModel, Field
 
 class SubmitRequest(BaseModel):
     vector: List[float] = Field(..., description="工件特征向量，长度需等于 FEATURE_DIM")
+    conclusion_only: bool = Field(
+        default=False,
+        description=(
+            "产线分拣闸只看复检结论：true 时受理与排队规则不变，"
+            "但首位专家出分后若结论已唯一即提前结单，撤回另一专家未开跑的任务，"
+            "缺失专家分与总分留空；false（默认）等齐两分给出完整分数"
+        ),
+    )
 
 
 class ExpertRouteInfo(BaseModel):
@@ -20,6 +28,7 @@ class ExpertRouteInfo(BaseModel):
 class SubmitAccepted(BaseModel):
     sample_id: str
     status: str
+    conclusion_only: bool = False
     selected_experts: List[ExpertRouteInfo]
     queue_positions: Dict[str, int]
 
@@ -40,6 +49,9 @@ class ExpertScoreItem(BaseModel):
 class SampleStatus(BaseModel):
     sample_id: str
     status: str  # queued / processing / completed / rejected
+    conclusion_only: bool = False
+    # 提前结单：结论已固定，缺失专家分与 final_score 留空
+    early_closed: bool = False
     selected_experts: List[int]
     expert_scores: List[ExpertScoreItem]
     final_score: Optional[float] = None

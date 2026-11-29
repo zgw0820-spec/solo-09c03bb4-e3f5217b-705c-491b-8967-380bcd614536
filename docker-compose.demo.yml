@@ -1,0 +1,12 @@
+# 演示用覆盖配置：小等候队列 + 关闭凑批等待 + 可观察的推理延迟，
+# 便于稳定复现 tests/smoke_conclusion_only.py 中的“提前结单 / 名额释放”。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build -d
+# 其余参数（端口、FEATURE_DIM、阈值等）继承 docker-compose.yml。
+services:
+  qc-score-service:
+    environment:
+      EXPERT_BATCH_SIZE: "2"
+      EXPERT_QUEUE_MAX: "4"
+      BATCH_LINGER_MS: "0"
+      INFERENCE_DELAY_MS: "80"

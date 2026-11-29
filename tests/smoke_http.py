@@ -46,7 +46,8 @@ def wait_status(sid, target, timeout=8.0):
 
 
 def main():
-    # 只恢复专家 1、2，专家 0 保持暂停
+    # 显式暂停专家 0，只恢复专家 1、2（不依赖服务重启后的默认状态）
+    post("/experts/0/pause", {"paused": True})
     post("/experts/1/pause", {"paused": False})
     post("/experts/2/pause", {"paused": False})
 

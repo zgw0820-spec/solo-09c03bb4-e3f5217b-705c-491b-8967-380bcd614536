@@ -4,13 +4,19 @@
 - 拥有独立的有界等候队列（容量 queue_max）；
 - 单消费者任务，同一时刻该专家只推理一个批次（asyncio.Lock 再兜底）；
 - 可暂停/恢复：暂停期间不再启动新批次，已入队样本保留；
-- 各专家互不阻塞，某个专家暂停不影响其他专家出分。
+- 各专家互不阻塞，某个专家暂停不影响其他专家出分；
+- 支持撤回样本：仍在等候队列里的立即摘除（名额立即可用），已被消费者
+  领走凑批但批次尚未开跑的不再参与推理，已开跑批次照常完成。
 
 Orchestrator 负责门控路由与受理规则：
 - 每条向量交给门控权重最高的两个专家；
 - 两个目标队列都有空位才受理，样本在两边同时入队；
 - 任一队列满则整体拒绝（两边都不入队），返回忙；
-- 两个专家都出分后按归一化权重合成最终缺陷分数。
+- 两个专家都出分后按归一化权重合成最终缺陷分数；
+- conclusion_only（只要结论）样本：首位专家出分后，若另一专家在 [0,1]
+  内无论给分多少，按原权重与阈值得到的复检结论都唯一，则提前结单：
+  缺失专家分与总分留空、结论冻结，并撤回另一专家未开跑的任务；
+  结论仍有两种可能时，等齐两分后按普通流程结单。
 """
 
 from __future__ import annotations
@@ -45,11 +51,16 @@ class _SampleRecord:
     selected_experts: List[int]
     normalized_weights: Dict[int, float]
     raw_weights: Dict[int, float]
+    conclusion_only: bool = False
     scores: Dict[int, float] = field(default_factory=dict)
     status: str = "queued"
     detail: Optional[str] = None
     final_score: Optional[float] = None
     reinspect: Optional[bool] = None
+    # 提前结单标记：结论已固定，迟到的第二份分数不再改写结果
+    early_closed: bool = False
+    # 已被撤回的专家：其队列任务已摘除/已开跑批次完成后分数被丢弃
+    revoked_experts: List[int] = field(default_factory=list)
 
 
 class ExpertWorker:
@@ -82,6 +93,10 @@ class ExpertWorker:
         self._running_batch = False
         self._total_batches = 0
         self._total_samples = 0
+        # 已被消费者从等候队列领出、但批次尚未推理完成的条目（含暂停等待/凑批中）
+        self._active_items: List[QueueItem] = []
+        # 已撤回的样本号：条目可能正在凑批/已开跑，回调时按此丢弃
+        self._cancelled: set[str] = set()
 
     @property
     def queue_max(self) -> int:
@@ -108,6 +123,53 @@ class ExpertWorker:
             return True
         except asyncio.QueueFull:
             return False
+
+    def queued_sample_ids(self) -> List[str]:
+        """仍在等候队列（尚未被消费者领走）的样本号，保持队列顺序。"""
+        return [it.sample_id for it in self._queue._queue]  # type: ignore[attr-defined]
+
+    def _remove_from_waiting_queue(self, sample_id: str) -> bool:
+        """从等候队列摘除指定样本；队列其余条目顺序不变，名额立即释放。"""
+        deque = self._queue._queue  # type: ignore[attr-defined]
+        for item in deque:
+            if item.sample_id == sample_id:
+                deque.remove(item)
+                # 与消费者 get() 配对，维护 unfinished_tasks 计数
+                self._queue.task_done()
+                return True
+        return False
+
+    def revoke_sample(self, sample_id: str) -> str:
+        """撤回该专家名下尚未开跑的样本任务。
+
+        返回：
+        - "removed"：样本在等候队列中，已立即摘除，等候位立即可用；
+        - "staged"：样本已被消费者领走凑批/在暂停等待，批次尚未开跑，
+          已标记撤回，本批次不会再带它推理；
+        - "running"：所在批次已经开跑，无法撤回，批次照常完成，
+          分数回调时由编排器丢弃；
+        - "not_found"：该专家名下已无此样本（已出分或已撤回）。
+        """
+        self._cancelled.add(sample_id)
+        if self._remove_from_waiting_queue(sample_id):
+            logger.info(
+                "expert %s revoked sample %s from waiting queue",
+                self.expert_id,
+                sample_id,
+            )
+            return "removed"
+        if not self._running_batch and any(
+            it.sample_id == sample_id for it in self._active_items
+        ):
+            logger.info(
+                "expert %s revoked staged sample %s (batch not started)",
+                self.expert_id,
+                sample_id,
+            )
+            return "staged"
+        if any(it.sample_id == sample_id for it in self._active_items):
+            return "running"
+        return "not_found"
 
     def set_paused(self, paused: bool) -> None:
         if paused:
@@ -146,40 +208,63 @@ class ExpertWorker:
         while True:
             # 1) 阻塞等待第一条样本
             first = await self._queue.get()
-            items: List[QueueItem] = [first]
+            self._active_items = [first]
+            gotten = 1
             try:
                 # 2) 暂停期间不启动新批次，已入队样本保留
                 await self._running.wait()
                 # 3) 短暂等候以凑成一批（不超过 batch_size）
                 if self._linger > 0:
                     await asyncio.sleep(self._linger)
-                while len(items) < self._batch_size:
+                while len(self._active_items) < self._batch_size:
                     try:
-                        items.append(self._queue.get_nowait())
+                        self._active_items.append(self._queue.get_nowait())
+                        gotten += 1
                     except asyncio.QueueEmpty:
                         break
-                # 4) 同一时刻该专家只跑一批
-                self._running_batch = True
-                async with self._infer_lock:
-                    if self._inference_delay > 0:
-                        # 模拟模型推理耗时，便于在测试中观察排队与忙状态
-                        await asyncio.sleep(self._inference_delay)
-                    vectors = [it.vector for it in items]
-                    scores = await asyncio.get_running_loop().run_in_executor(
-                        self._executor, self._pool.infer, self.expert_id, vectors
+
+                # 4) 批次开跑前摘除已撤回样本（含凑批期间被撤回的）
+                items = [
+                    it for it in self._active_items if it.sample_id not in self._cancelled
+                ]
+                revoked_in_stage = len(self._active_items) - len(items)
+                if items:
+                    # 5) 同一时刻该专家只跑一批；已开跑批次不被撤回打断
+                    self._running_batch = True
+                    async with self._infer_lock:
+                        if self._inference_delay > 0:
+                            # 模拟模型推理耗时，便于在测试中观察排队与忙状态
+                            await asyncio.sleep(self._inference_delay)
+                        vectors = [it.vector for it in items]
+                        scores = await asyncio.get_running_loop().run_in_executor(
+                            self._executor, self._pool.infer, self.expert_id, vectors
+                        )
+                    self._total_batches += 1
+                    self._total_samples += len(items)
+                    # 6) 逐条回调上报分数；批次开跑后撤回的（running）在此被丢弃
+                    for item, score in zip(items, scores):
+                        if item.sample_id in self._cancelled:
+                            logger.info(
+                                "expert %s discards late score for revoked sample %s",
+                                self.expert_id,
+                                item.sample_id,
+                            )
+                            continue
+                        await self._on_score(item.sample_id, self.expert_id, float(score))
+                if revoked_in_stage:
+                    logger.info(
+                        "expert %s dropped %s revoked item(s) before batch start",
+                        self.expert_id,
+                        revoked_in_stage,
                     )
-                self._total_batches += 1
-                self._total_samples += len(items)
-                # 5) 逐条回调上报分数
-                for item, score in zip(items, scores):
-                    await self._on_score(item.sample_id, self.expert_id, float(score))
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("expert %s batch failed", self.expert_id)
             finally:
                 self._running_batch = False
-                for _ in items:
+                self._active_items = []
+                for _ in range(gotten):
                     self._queue.task_done()
 
 
@@ -251,10 +336,14 @@ class Orchestrator:
             await worker.stop()
         self._executor.shutdown(wait=False, cancel_futures=True)
 
-    async def submit(self, vector: np.ndarray) -> Tuple[bool, dict]:
+    async def submit(
+        self, vector: np.ndarray, conclusion_only: bool = False
+    ) -> Tuple[bool, dict]:
         """提交一条向量。
 
         返回 (是否受理, 内容字典)。拒绝时两边队列都不会入队。
+        conclusion_only=True 表示只要复检结论：首位专家出分后若结论已唯一，
+        允许提前结单并撤回另一专家未开跑的任务；受理与排队规则不变。
         """
         decision: GateDecision = self._pool.route(vector)
         selected = list(decision.selected_experts)
@@ -282,6 +371,7 @@ class Orchestrator:
                     selected[0]: decision.raw_weights[0],
                     selected[1]: decision.raw_weights[1],
                 },
+                conclusion_only=conclusion_only,
             )
             self._records[sample_id] = record
 
@@ -296,6 +386,7 @@ class Orchestrator:
             return True, {
                 "sample_id": sample_id,
                 "status": record.status,
+                "conclusion_only": conclusion_only,
                 "selected_experts": [
                     {
                         "expert_id": expert_id,
@@ -311,23 +402,99 @@ class Orchestrator:
         record = self._records.get(sample_id)
         if record is None:  # 理论上不会发生
             return
+        # 已结单（含提前结单）后才到达的迟到分数：结果固定，一律丢弃
+        if record.status == "completed":
+            logger.info(
+                "sample %s already finalized, late score from expert %s ignored",
+                sample_id,
+                expert_id,
+            )
+            return
         record.scores[expert_id] = score
         if record.status == "queued":
             record.status = "processing"
+
+        # 只要结论的样本：首位专家出分后，先看结论是否已唯一
+        if record.conclusion_only and len(record.scores) == 1:
+            verdict = self._early_verdict(record)
+            if verdict is not None:
+                self._finalize_early(record, verdict, score, expert_id)
+                return
+
+        # 结论仍有两种可能，或为普通请求：等齐两位专家的分数
         if len(record.scores) == len(record.selected_experts):
-            final_score = sum(
-                record.normalized_weights[e] * record.scores[e]
-                for e in record.selected_experts
-            )
-            record.final_score = float(final_score)
-            record.reinspect = final_score >= settings.reinspect_threshold
-            record.status = "completed"
-            logger.info(
-                "sample %s completed final_score=%.4f reinspect=%s",
-                sample_id,
-                final_score,
-                record.reinspect,
-            )
+            self._finalize_full(record)
+
+    @staticmethod
+    def _early_verdict(record: _SampleRecord) -> Optional[bool]:
+        """首份分数到达后，另一专家在 [0,1] 内任意给分，复检结论是否唯一。
+
+        合成总分 final = w_a * s_a + w_m * s_m，其中缺失专家权重 w_m > 0、
+        其分数 s_m ∈ [0,1]（含两端）。阈值判定沿用普通请求的原始权重与阈值。
+        结论唯一（恒复检或恒不复检）时返回该结论，否则返回 None 表示需等齐。
+        """
+        scored = next(iter(record.scores))
+        missing = next(e for e in record.selected_experts if e != scored)
+        known = record.scores[scored]
+        w_known = record.normalized_weights[scored]
+        w_missing = record.normalized_weights[missing]
+        base = w_known * known
+        lowest = base                      # s_missing = 0
+        highest = base + w_missing         # s_missing = 1
+        threshold = settings.reinspect_threshold
+        always_reinspect = lowest >= threshold
+        never_reinspect = highest < threshold
+        if always_reinspect:
+            return True
+        if never_reinspect:
+            return False
+        return None
+
+    def _finalize_early(
+        self,
+        record: _SampleRecord,
+        verdict: bool,
+        first_score: float,
+        scored_expert: int,
+    ) -> None:
+        missing = next(e for e in record.selected_experts if e != scored_expert)
+        record.reinspect = verdict
+        # 缺的专家分与总分留空（None），查询结果就此固定
+        record.final_score = None
+        record.early_closed = True
+        record.status = "completed"
+        record.detail = (
+            "提前结单：仅凭专家 %s 的分数 %.6f 即可确定复检结论，"
+            "专家 %s 的任务已撤回，其分数与总分留空"
+            % (scored_expert, first_score, missing)
+        )
+        outcome = self._workers[missing].revoke_sample(record.sample_id)
+        record.revoked_experts = [missing]
+        logger.info(
+            "sample %s early-closed reinspect=%s (expert %s scored %.4f), "
+            "revoke expert %s -> %s",
+            record.sample_id,
+            verdict,
+            scored_expert,
+            first_score,
+            missing,
+            outcome,
+        )
+
+    def _finalize_full(self, record: _SampleRecord) -> None:
+        final_score = sum(
+            record.normalized_weights[e] * record.scores[e]
+            for e in record.selected_experts
+        )
+        record.final_score = float(final_score)
+        record.reinspect = final_score >= settings.reinspect_threshold
+        record.status = "completed"
+        logger.info(
+            "sample %s completed final_score=%.4f reinspect=%s",
+            record.sample_id,
+            final_score,
+            record.reinspect,
+        )
 
     def get_status(self, sample_id: str) -> Optional[dict]:
         record = self._records.get(sample_id)
@@ -336,6 +503,8 @@ class Orchestrator:
         return {
             "sample_id": record.sample_id,
             "status": record.status,
+            "conclusion_only": record.conclusion_only,
+            "early_closed": record.early_closed,
             "selected_experts": list(record.selected_experts),
             "expert_scores": [
                 {
